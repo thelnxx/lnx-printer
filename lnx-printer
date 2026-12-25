@@ -1,0 +1,1154 @@
+#!/usr/bin/env python3
+"""lnx-printer: Arch Linux printer diagnostics and one-shot driver fixer."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+import hashlib
+import hmac
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+APP_NAME = "lnx-printer"
+APP_VERSION = "1.0.0"
+
+# Security: disallow leading dashes to prevent CLI option injection in lpadmin/lp/cancel.
+VALID_QUEUE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+USB_URI_RE = re.compile(
+    r"^usb://Canon/[A-Za-z0-9%._-]+\?"
+    r"(?:[A-Za-z0-9._-]+=[A-Za-z0-9._-]+&)*"
+    r"serial=([A-Za-z0-9._-]+)"
+    r"(?:&[A-Za-z0-9._-]+=[A-Za-z0-9._-]+)*$"
+)
+LEGACY_CANON_BACKEND_RE = re.compile(r"^(?:cnijbe2?|cnijusb)://Canon/.*$", re.IGNORECASE)
+LPSTAT_DEVICE_RE = re.compile(r"^device for ([^:\s]+):\s+(\S+)$")
+
+BUILD_TOOL_PACKAGES: dict[str, str] = {
+    "curl": "curl",
+    "ar": "binutils",
+    "tar": "tar",
+    "bsdtar": "libarchive",
+    "fakeroot": "fakeroot",
+    "makepkg": "pacman",
+}
+
+DEFAULT_BACKUP_DIR = Path.home() / ".local" / "share" / "canon-driver-backup"
+
+# Static PKGBUILD for cnijfilter-e400series 4.10-1:
+# - Adds libxml2-legacy (provides libxml2.so.2 required by cnijlgmon2 on modern Arch).
+# - Sets options=('!strip' '!debug') so 2013 proprietary binaries are not corrupted.
+# - Recreates /usr/share/cups/model/canone400.ppd symlink performed by the .deb postinst.
+# - Keeps MD5 because it is the exact upstream AUR integrity checksum for this tarball.
+CANON_E400_PKGBUILD = """pkgname=cnijfilter-e400series
+pkgver=4.10
+pkgrel=1
+pkgdesc="Canon IJ Printer Driver (for E400 series)"
+arch=('x86_64')
+url="https://www.canon-europe.com/support/"
+license=('LicenseRef-Canon_EULA')
+depends=('popt' 'libcups' 'libxml2' 'libxml2-legacy')
+options=('!strip' '!debug')
+source=('cnijfilter-e400series-4.10-1-deb.tar.gz')
+md5sums=('0b8f335b6298561e67db957528f8ed34')
+
+package() {
+    cd "$pkgdir"
+
+    ar -x "$srcdir/${pkgname}-${pkgver}-1-deb/packages/cnijfilter-common_${pkgver}-1_amd64.deb" data.tar.gz
+    tar -xf data.tar.gz && rm data.tar.gz
+
+    ar -x "$srcdir/${pkgname}-${pkgver}-1-deb/packages/cnijfilter-e400series_${pkgver}-1_amd64.deb" data.tar.gz
+    tar -xf data.tar.gz && rm data.tar.gz
+
+    chmod 664 usr/lib/bjlib/cnnet.ini
+    chown root:root usr/lib/bjlib/cnnet.ini
+
+    install -d usr/share/cups/model
+    ln -s /usr/share/ppd/canone400.ppd usr/share/cups/model/canone400.ppd
+
+    install -d usr/share/licenses/cnijfilter-e400series
+    mv usr/share/doc/cnijfilter-common/LICENSE-cnijfilter-${pkgver}*.txt usr/share/licenses/cnijfilter-e400series/
+    rm -r usr/share/doc/
+
+    mv etc/udev usr/lib/
+    rmdir etc/
+}
+"""
+
+
+@dataclass(frozen=True)
+class PrinterProfile:
+    slug: str
+    display_name: str
+    default_queue: str
+    usb_ids: tuple[str, ...]
+    uri_markers: tuple[str, ...]
+    driver_package: str
+    driver_version: str
+    ppd_path: Path
+    ppd_model_symlink: Path
+    archive_name: str
+    archive_md5: str
+    primary_url: str
+    fallback_url: str
+    runtime_packages: tuple[str, ...]
+    driver_binaries: tuple[str, ...]
+    default_page_size: str
+    default_media_type: str
+    status: str
+    summary: str
+
+
+SUPPORTED_MODELS: dict[str, PrinterProfile] = {
+    "canon-e414": PrinterProfile(
+        slug="canon-e414",
+        display_name="Canon PIXMA E414 (E410 series)",
+        default_queue="Canon_E414",
+        usb_ids=("04a9:181e",),
+        uri_markers=("E410", "E414"),
+        driver_package="cnijfilter-e400series",
+        driver_version="4.10-1",
+        ppd_path=Path("/usr/share/ppd/canone400.ppd"),
+        ppd_model_symlink=Path("/usr/share/cups/model/canone400.ppd"),
+        archive_name="cnijfilter-e400series-4.10-1-deb.tar.gz",
+        archive_md5="0b8f335b6298561e67db957528f8ed34",
+        primary_url=(
+            "https://gdlp01.c-wss.com/gds/1/0100005881/01/"
+            "cnijfilter-e400series-4.10-1-deb.tar.gz"
+        ),
+        fallback_url=(
+            "https://web.archive.org/web/20231214133538id_/"
+            "http://gdlp01.c-wss.com/gds/1/0100005881/01/"
+            "cnijfilter-e400series-4.10-1-deb.tar.gz"
+        ),
+        runtime_packages=(
+            "cups",
+            "cups-filters",
+            "libcups",
+            "ghostscript",
+            "popt",
+            "libxml2",
+            "libxml2-legacy",
+            "usbutils",
+        ),
+        driver_binaries=(
+            "/usr/lib/cups/filter/pstocanonij",
+            "/usr/lib/cups/filter/cmdtocanonij",
+            "/usr/bin/cife400",
+            "/usr/bin/cnijlgmon2",
+            "/usr/bin/cngpijmnt",
+        ),
+        default_page_size="A4",
+        default_media_type="plain",
+        status="Supported",
+        summary="Fixes black-striped Gutenprint output and silent cnijfilter2/cnijbe2 jobs via E400 4.10-1 + plain usb://.",
+    )
+}
+
+
+@dataclass(frozen=True)
+class PackageManagers:
+    has_pacman: bool
+    # aur_helper (str | None): Detected AUR helper.
+    #   - "paru" : Preferred if installed.
+    #   - "yay"  : Used if paru is absent.
+    #   - None   : No supported AUR helper found (core fix still works via makepkg + pacman).
+    aur_helper: str | None
+
+
+@dataclass
+class QueueInfo:
+    name: str
+    uri: str
+    disabled: bool = False
+    nickname: str = ""
+    cups_filters: list[str] = field(default_factory=list)
+    default_page_size: str = ""
+
+
+@dataclass
+class DiagnosticReport:
+    usb_connected: bool = False
+    usb_line: str = ""
+    usb_uri: str | None = None
+    usb_serial: str | None = None
+    legacy_backend_uris: list[str] = field(default_factory=list)
+    cups_active: bool = False
+    cups_enabled: bool = False
+    missing_runtime_packages: list[str] = field(default_factory=list)
+    missing_build_packages: list[str] = field(default_factory=list)
+    driver_installed: bool = False
+    ppd_exists: bool = False
+    ppd_symlink_exists: bool = False
+    missing_shared_libs: dict[str, list[str]] = field(default_factory=dict)
+    default_queue: str | None = None
+    target_queue_info: QueueInfo | None = None
+    conflicting_queues: list[QueueInfo] = field(default_factory=list)
+    issues: list[str] = field(default_factory=list)
+    needs_driver_install: bool = False
+    needs_queue_setup: bool = False
+
+
+def print_info(message: str) -> None:
+    print(f"[INFO] {message}")
+
+
+def print_ok(message: str) -> None:
+    print(f"[ OK ] {message}")
+
+
+def print_warn(message: str) -> None:
+    print(f"[WARN] {message}")
+
+
+def print_err(message: str) -> None:
+    print(f"[FAIL] {message}", file=sys.stderr)
+
+
+def build_c_locale_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["LC_ALL"] = "C"
+    env["LANG"] = "C"
+    return env
+
+
+def run_text(
+    args: list[str],
+    *,
+    use_sudo: bool = False,
+    timeout: int = 30,
+    cwd: Path | None = None,
+    capture: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    command = (["sudo", "env", "LC_ALL=C", "LANG=C"] if (use_sudo and capture) else (["sudo"] if use_sudo else [])) + args
+    return subprocess.run(
+        command,
+        cwd=cwd,
+        env=build_c_locale_env(),
+        text=True,
+        capture_output=capture,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def run_bytes(
+    args: list[str],
+    *,
+    use_sudo: bool = False,
+    timeout: int = 30,
+) -> subprocess.CompletedProcess[bytes]:
+    command = (["sudo", "env", "LC_ALL=C", "LANG=C"] if use_sudo else []) + args
+    return subprocess.run(
+        command,
+        env=build_c_locale_env(),
+        capture_output=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def is_arch_based() -> bool:
+    if shutil.which("pacman") is None:
+        return False
+    os_release = Path("/etc/os-release")
+    if not os_release.is_file():
+        return True
+    content = os_release.read_text(encoding="utf-8", errors="ignore").lower()
+    return ("id=arch" in content) or ("arch" in content and "id_like=" in content) or ("pacman" in content)
+
+
+def detect_package_managers() -> PackageManagers:
+    has_pacman = shutil.which("pacman") is not None
+    aur_helper: str | None = None
+    if shutil.which("paru") is not None:
+        aur_helper = "paru"
+    elif shutil.which("yay") is not None:
+        aur_helper = "yay"
+    return PackageManagers(has_pacman=has_pacman, aur_helper=aur_helper)
+
+
+def show_overview(package_managers: PackageManagers) -> None:
+    aur_text = package_managers.aur_helper if package_managers.aur_helper else "none detected (core fix uses pacman + makepkg)"
+    print(f"{APP_NAME} v{APP_VERSION}")
+    print("Focused diagnostics and one-shot printer driver fixes for Arch-based Linux.")
+    print()
+    print(f"Environment:")
+    print(f"  pacman     : {'available' if package_managers.has_pacman else 'missing'}")
+    print(f"  AUR helper : {aur_text}")
+    print()
+    print("Supported models:")
+    for profile in SUPPORTED_MODELS.values():
+        print(f"  {profile.slug:<14} {profile.display_name} [{profile.status}]")
+        print(f"                 {profile.summary}")
+    print()
+    print("Usage:")
+    print(f"  {APP_NAME} canon-e414                Diagnose and fix Canon PIXMA E414")
+    print(f"  {APP_NAME} canon-e414 --check        Diagnose only (no system changes)")
+    print(f"  {APP_NAME} canon-e414 --yes          Apply fix without interactive prompt")
+    print(f"  {APP_NAME} canon-e414 --test-print   Also print a 1-line A4 test page")
+    print(f"  {APP_NAME} canon-e414 --with-pritingo Install pritingo via paru/yay")
+    print(f"  {APP_NAME} list                      List supported printer models")
+    print()
+    print(f"Run '{APP_NAME} --help' to see all flags and valid values.")
+
+
+def show_supported_models() -> None:
+    print("Supported printer models:")
+    for profile in SUPPORTED_MODELS.values():
+        print(f"- {profile.slug}: {profile.display_name} ({profile.status})")
+        print(f"  USB IDs : {', '.join(profile.usb_ids)}")
+        print(f"  Driver  : {profile.driver_package} {profile.driver_version}")
+        print(f"  Note    : {profile.summary}")
+
+
+def validate_queue_name(queue_name: str) -> bool:
+    return bool(VALID_QUEUE_NAME_RE.fullmatch(queue_name))
+
+
+def validate_usb_uri(uri: str, profile: PrinterProfile) -> str | None:
+    match = USB_URI_RE.fullmatch(uri)
+    if not match:
+        return None
+    upper_uri = uri.upper()
+    if not any(marker.upper() in upper_uri for marker in profile.uri_markers):
+        return None
+    return match.group(1)
+
+
+def is_pacman_package_installed(package_name: str) -> bool:
+    return run_text(["pacman", "-Q", "--", package_name], timeout=10).returncode == 0
+
+
+def check_shared_libraries(binaries: tuple[str, ...]) -> dict[str, list[str]]:
+    missing: dict[str, list[str]] = {}
+    if shutil.which("ldd") is None:
+        return missing
+    for binary in binaries:
+        binary_path = Path(binary)
+        if not binary_path.is_file():
+            continue
+        result = run_text(["ldd", "--", binary], timeout=10)
+        not_found = [
+            line.strip()
+            for line in result.stdout.splitlines()
+            if "not found" in line
+        ]
+        if not_found:
+            missing[binary] = not_found
+    return missing
+
+
+def inspect_ppd(queue_name: str) -> tuple[str, list[str], str]:
+    if not validate_queue_name(queue_name):
+        return "", [], ""
+    ppd_file = Path("/etc/cups/ppd") / f"{queue_name}.ppd"
+    result = run_text(
+        [
+            "grep",
+            "-E",
+            r"^\*(NickName|cupsFilter|DefaultPageSize):",
+            "--",
+            str(ppd_file),
+        ],
+        use_sudo=True,
+        timeout=10,
+    )
+    if result.returncode != 0:
+        return "", [], ""
+
+    nickname = ""
+    cups_filters: list[str] = []
+    default_page_size = ""
+    for raw_line in result.stdout.splitlines():
+        line = raw_line.strip()
+        if line.startswith("*NickName:"):
+            nickname = line.split(":", 1)[1].strip().strip('"')
+        elif line.startswith("*cupsFilter:"):
+            cups_filters.append(line.split(":", 1)[1].strip().strip('"'))
+        elif line.startswith("*DefaultPageSize:"):
+            default_page_size = line.split(":", 1)[1].strip()
+    return nickname, cups_filters, default_page_size
+
+
+def diagnose_printer(
+    profile: PrinterProfile,
+    target_queue: str,
+    override_uri: str | None,
+) -> DiagnosticReport:
+    report = DiagnosticReport()
+
+    for package in profile.runtime_packages:
+        if not is_pacman_package_installed(package):
+            report.missing_runtime_packages.append(package)
+    if report.missing_runtime_packages:
+        report.issues.append(
+            f"Missing required Arch packages: {', '.join(report.missing_runtime_packages)}"
+        )
+
+    for tool, package in BUILD_TOOL_PACKAGES.items():
+        if shutil.which(tool) is None and package not in report.missing_build_packages:
+            report.missing_build_packages.append(package)
+
+    report.driver_installed = is_pacman_package_installed(profile.driver_package)
+    report.ppd_exists = profile.ppd_path.is_file()
+    report.ppd_symlink_exists = profile.ppd_model_symlink.exists()
+    report.missing_shared_libs = check_shared_libraries(profile.driver_binaries)
+
+    if not report.driver_installed or not report.ppd_exists:
+        report.needs_driver_install = True
+        report.issues.append(
+            f"{profile.driver_package} {profile.driver_version} is missing. "
+            "Upstream Canon URL returns HTTP 404; lnx-printer will fetch and MD5-verify "
+            "the archived package or use a local backup."
+        )
+    elif not report.ppd_symlink_exists:
+        report.issues.append(
+            f"PPD symlink missing: {profile.ppd_model_symlink} -> {profile.ppd_path}."
+        )
+
+    if report.missing_shared_libs:
+        report.needs_driver_install = report.needs_driver_install or (
+            "libxml2-legacy" in report.missing_runtime_packages
+        )
+        for binary, libs in report.missing_shared_libs.items():
+            report.issues.append(f"Unresolved shared libraries for {binary}: {', '.join(libs)}")
+
+    if shutil.which("systemctl") is not None:
+        active_res = run_text(["systemctl", "is-active", "cups.service"], timeout=10)
+        enabled_res = run_text(["systemctl", "is-enabled", "cups.service"], timeout=10)
+        report.cups_active = active_res.returncode == 0 and active_res.stdout.strip() == "active"
+        report.cups_enabled = enabled_res.returncode == 0 and enabled_res.stdout.strip() in {
+            "enabled",
+            "enabled-runtime",
+        }
+        if not report.cups_active or not report.cups_enabled:
+            report.issues.append(
+                f"cups.service is active={report.cups_active}, enabled={report.cups_enabled}."
+            )
+
+    if shutil.which("lsusb") is not None:
+        lsusb_res = run_text(["lsusb"], timeout=10)
+        for line in lsusb_res.stdout.splitlines():
+            if any(re.search(rf"\bid\s+{re.escape(usb_id)}\b", line, re.IGNORECASE) for usb_id in profile.usb_ids):
+                report.usb_connected = True
+                report.usb_line = line.strip()
+                break
+        if not report.usb_connected:
+            report.issues.append(
+                f"Printer USB device ({', '.join(profile.usb_ids)}) not detected. "
+                "Power on the printer and plug it directly into a laptop/PC USB port "
+                "(avoid modem/router USB ports)."
+            )
+
+    if override_uri is not None:
+        serial = validate_usb_uri(override_uri, profile)
+        report.usb_uri = override_uri
+        report.usb_serial = serial
+    elif report.cups_active and shutil.which("lpinfo") is not None:
+        lpinfo_res = run_text(["lpinfo", "-v"], use_sudo=True, timeout=20)
+        for line in lpinfo_res.stdout.splitlines():
+            parts = line.strip().split()
+            if len(parts) < 2:
+                continue
+            candidate = parts[1]
+            if LEGACY_CANON_BACKEND_RE.fullmatch(candidate):
+                report.legacy_backend_uris.append(candidate)
+                continue
+            serial = validate_usb_uri(candidate, profile)
+            if serial is not None and report.usb_uri is None:
+                report.usb_uri = candidate
+                report.usb_serial = serial
+
+    if report.usb_connected and report.cups_active and report.usb_uri is None:
+        report.issues.append(
+            "Printer is visible on USB, but CUPS did not expose a plain usb:// URI."
+        )
+
+    if report.cups_active and shutil.which("lpstat") is not None:
+        default_res = run_text(["lpstat", "-d"], timeout=10)
+        if "system default destination:" in default_res.stdout:
+            report.default_queue = default_res.stdout.split(":", 1)[1].strip()
+
+        disabled_queues: set[str] = set()
+        state_res = run_text(["lpstat", "-p"], timeout=10)
+        for line in state_res.stdout.splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 3 and parts[0] == "printer" and "disabled" in line.lower():
+                disabled_queues.add(parts[1])
+
+        devices_res = run_text(["lpstat", "-v"], timeout=10)
+        for line in devices_res.stdout.splitlines():
+            match = LPSTAT_DEVICE_RE.fullmatch(line.strip())
+            if not match:
+                continue
+            queue_name, queue_uri = match.groups()
+            is_related = (
+                queue_name == target_queue
+                or (report.usb_serial is not None and report.usb_serial in queue_uri)
+                or any(marker.upper() in queue_uri.upper() for marker in profile.uri_markers)
+            )
+            if not is_related:
+                continue
+
+            nickname, filters, default_page_size = inspect_ppd(queue_name)
+            info = QueueInfo(
+                name=queue_name,
+                uri=queue_uri,
+                disabled=(queue_name in disabled_queues),
+                nickname=nickname,
+                cups_filters=filters,
+                default_page_size=default_page_size,
+            )
+            if queue_name == target_queue:
+                report.target_queue_info = info
+            else:
+                report.conflicting_queues.append(info)
+                report.needs_queue_setup = True
+                report.issues.append(
+                    f"Conflicting/legacy queue '{queue_name}' found ({queue_uri}) "
+                    f"using '{nickname or 'unknown PPD'}'."
+                )
+
+            joined_filters = " ".join(filters).lower()
+            if "rastertogutenprint" in joined_filters:
+                report.needs_queue_setup = True
+                report.issues.append(
+                    f"Queue '{queue_name}' uses Gutenprint (rastertogutenprint), which causes "
+                    "solid black striped A4 prints on Canon E414."
+                )
+            elif "rastertocanonij" in joined_filters or "e470" in nickname.lower():
+                report.needs_queue_setup = True
+                report.issues.append(
+                    f"Queue '{queue_name}' uses cnijfilter2/wrong PPD ('{nickname}'), "
+                    "which lacks E400 support and completes silently without printing."
+                )
+            elif "pstocanonij" not in joined_filters:
+                report.needs_queue_setup = True
+                report.issues.append(
+                    f"Queue '{queue_name}' is not using pstocanonij ('{nickname or 'unknown'}')."
+                )
+
+            if LEGACY_CANON_BACKEND_RE.fullmatch(queue_uri):
+                report.needs_queue_setup = True
+                report.issues.append(
+                    f"Queue '{queue_name}' uses Canon proprietary backend ({queue_uri}), "
+                    "which marks jobs done without printing on E410/E414. Plain usb:// is required."
+                )
+            if info.disabled:
+                report.needs_queue_setup = True
+                report.issues.append(f"Queue '{queue_name}' is disabled.")
+            if default_page_size and default_page_size.lower() != profile.default_page_size.lower():
+                report.needs_queue_setup = True
+                report.issues.append(
+                    f"Queue '{queue_name}' defaults to PageSize={default_page_size} "
+                    f"instead of {profile.default_page_size}."
+                )
+
+    if report.target_queue_info is None:
+        report.needs_queue_setup = True
+        report.issues.append(f"Target CUPS queue '{target_queue}' does not exist yet.")
+    elif report.default_queue != target_queue:
+        report.needs_queue_setup = True
+        report.issues.append(
+            f"Default destination is '{report.default_queue or 'none'}' instead of '{target_queue}'."
+        )
+
+    if report.needs_driver_install and report.missing_build_packages:
+        report.issues.append(
+            f"Missing build tools for makepkg: {', '.join(report.missing_build_packages)}"
+        )
+
+    return report
+
+
+def print_diagnostics(profile: PrinterProfile, report: DiagnosticReport) -> None:
+    print(f"=== Diagnostics: {profile.display_name} ===")
+    if report.usb_connected:
+        print_ok(f"USB detected: {report.usb_line}")
+    else:
+        print_warn("USB printer not currently detected.")
+
+    if report.usb_uri:
+        print_ok(f"Plain USB URI: {report.usb_uri}")
+    if report.legacy_backend_uris:
+        print_info(
+            "Ignoring Canon backend URI(s) (known silent no-print issue): "
+            + ", ".join(report.legacy_backend_uris)
+        )
+
+    if not report.issues:
+        print_ok("No issues found. System matches the working Canon E414 configuration.")
+        return
+
+    print()
+    print(f"Detected {len(report.issues)} issue(s):")
+    for index, issue in enumerate(report.issues, start=1):
+        print(f"  {index}. {issue}")
+
+
+def confirm_action(prompt: str, assume_yes: bool) -> bool:
+    if assume_yes:
+        return True
+    try:
+        answer = input(f"{prompt} [Y/n]: ").strip().lower()
+    except EOFError:
+        return False
+    return answer in {"", "y", "yes", "e", "evet"}
+
+
+def verify_file_md5(path: Path, expected_md5: str) -> bool:
+    digest = hashlib.md5()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return hmac.compare_digest(digest.hexdigest(), expected_md5)
+
+
+def install_repo_packages(packages: list[str]) -> bool:
+    if not packages:
+        return True
+    print_info(f"Installing required repository packages: {' '.join(packages)}")
+    # Guard against stale/empty local sync databases without performing partial upgrades.
+    for pkg in packages:
+        if run_text(["pacman", "-Si", "--", pkg], timeout=15).returncode != 0:
+            print_err(
+                f"Package '{pkg}' was not found in pacman sync databases. "
+                "Run 'sudo pacman -Syu' first and retry."
+            )
+            return False
+    result = run_text(
+        ["pacman", "-S", "--needed", "--", *packages],
+        use_sudo=True,
+        timeout=300,
+        capture=False,
+    )
+    return result.returncode == 0
+
+
+def ensure_cups_running() -> bool:
+    active_res = run_text(["systemctl", "is-active", "cups.service"], timeout=10)
+    enabled_res = run_text(["systemctl", "is-enabled", "cups.service"], timeout=10)
+    if active_res.returncode == 0 and enabled_res.returncode == 0 and enabled_res.stdout.strip() in {"enabled", "enabled-runtime"}:
+        return True
+    print_info("Enabling and starting cups.service...")
+    result = run_text(
+        ["systemctl", "enable", "--now", "cups.service"],
+        use_sudo=True,
+        timeout=30,
+        capture=False,
+    )
+    return result.returncode == 0
+
+
+def download_with_curl(url: str, destination: Path, connect_timeout: int, max_time: int) -> bool:
+    result = run_text(
+        [
+            "curl",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--tlsv1.2",
+            "-fSL",
+            "--connect-timeout",
+            str(connect_timeout),
+            "--max-time",
+            str(max_time),
+            "--output",
+            str(destination),
+            url,
+        ],
+        timeout=max_time + 10,
+        capture=False,
+    )
+    return result.returncode == 0 and destination.is_file() and destination.stat().st_size > 0
+
+
+def acquire_verified_archive(
+    profile: PrinterProfile,
+    build_dir: Path,
+    local_archive: Path | None,
+    save_backup: bool,
+) -> Path | None:
+    target_path = build_dir / profile.archive_name
+
+    if local_archive is not None:
+        resolved = local_archive.expanduser().resolve()
+        if not resolved.is_file():
+            print_err(f"Local archive does not exist: {resolved}")
+            return None
+        if not verify_file_md5(resolved, profile.archive_md5):
+            print_err(f"MD5 mismatch for local archive: {resolved}")
+            return None
+        shutil.copy2(resolved, target_path)
+        print_ok(f"Verified local archive: {resolved}")
+        return target_path
+
+    backup_path = DEFAULT_BACKUP_DIR / profile.archive_name
+    if backup_path.is_file():
+        if verify_file_md5(backup_path, profile.archive_md5):
+            shutil.copy2(backup_path, target_path)
+            print_ok(f"Reusing MD5-verified backup: {backup_path}")
+            return target_path
+        print_warn(f"Existing backup failed MD5 check, ignoring: {backup_path}")
+
+    print_info("Checking official Canon HTTPS URL...")
+    downloaded = download_with_curl(profile.primary_url, target_path, connect_timeout=5, max_time=15)
+    if not downloaded:
+        print_warn("Official Canon URL unavailable (expected HTTP 404). Trying Wayback Machine snapshot...")
+        downloaded = download_with_curl(profile.fallback_url, target_path, connect_timeout=10, max_time=120)
+
+    if not downloaded:
+        print_err(
+            "Failed to download driver archive. Supply a verified copy via --archive /path/to/"
+            + profile.archive_name
+        )
+        return None
+
+    if not verify_file_md5(target_path, profile.archive_md5):
+        target_path.unlink(missing_ok=True)
+        print_err("Downloaded archive failed MD5 integrity verification and was removed.")
+        return None
+
+    print_ok(f"Driver archive verified (MD5: {profile.archive_md5}).")
+
+    if save_backup:
+        DEFAULT_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(target_path, backup_path)
+        print_ok(f"Saved offline backup to: {backup_path}")
+
+    return target_path
+
+
+def build_and_install_e400_driver(
+    profile: PrinterProfile,
+    local_archive: Path | None,
+    save_backup: bool,
+) -> bool:
+    if platform.machine() != "x86_64":
+        print_err(
+            f"Unsupported CPU architecture '{platform.machine()}'. "
+            "Canon's prebuilt cnijfilter-e400series 4.10-1 archive is x86_64 only."
+        )
+        return False
+
+    with tempfile.TemporaryDirectory(prefix="lnx-printer-") as temp_name:
+        build_dir = Path(temp_name)
+        build_dir.chmod(0o700)
+
+        archive = acquire_verified_archive(profile, build_dir, local_archive, save_backup)
+        if archive is None:
+            return False
+
+        pkgbuild_path = build_dir / "PKGBUILD"
+        pkgbuild_path.write_text(CANON_E400_PKGBUILD, encoding="utf-8")
+
+        print_info(f"Building {profile.driver_package} {profile.driver_version} with makepkg...")
+        build_res = run_text(
+            ["makepkg", "-f", "--noconfirm"],
+            cwd=build_dir,
+            timeout=180,
+            capture=False,
+        )
+        if build_res.returncode != 0:
+            print_err("makepkg failed.")
+            return False
+
+        built_packages = [
+            path
+            for path in build_dir.glob(f"{profile.driver_package}-{profile.driver_version}-*.pkg.tar.*")
+            if path.suffix != ".sig" and "-debug-" not in path.name
+        ]
+        if not built_packages:
+            print_err("Built package archive was not found.")
+            return False
+
+        install_res = run_text(
+            ["pacman", "-U", "--noconfirm", "--", str(built_packages[0])],
+            use_sudo=True,
+            timeout=120,
+            capture=False,
+        )
+        if install_res.returncode != 0:
+            print_err("pacman -U failed.")
+            return False
+
+    run_text(["ldconfig"], use_sudo=True, timeout=20, capture=False)
+    run_text(["udevadm", "control", "--reload-rules"], use_sudo=True, timeout=20, capture=False)
+    run_text(
+        ["udevadm", "trigger", "--action=add", "--subsystem-match=usb"],
+        use_sudo=True,
+        timeout=20,
+        capture=False,
+    )
+
+    missing_libs = check_shared_libraries(profile.driver_binaries)
+    if missing_libs:
+        for binary, libs in missing_libs.items():
+            print_err(f"Missing shared libraries for {binary}: {', '.join(libs)}")
+        return False
+
+    print_ok(f"{profile.driver_package} {profile.driver_version} installed and all libraries resolved.")
+    return True
+
+
+def ensure_ppd_symlink(profile: PrinterProfile) -> bool:
+    if profile.ppd_model_symlink.exists():
+        return True
+    if not profile.ppd_path.is_file():
+        return False
+    run_text(["mkdir", "-p", "--", str(profile.ppd_model_symlink.parent)], use_sudo=True, timeout=10)
+    result = run_text(
+        ["ln", "-sf", "--", str(profile.ppd_path), str(profile.ppd_model_symlink)],
+        use_sudo=True,
+        timeout=10,
+    )
+    return result.returncode == 0
+
+
+def configure_cups_queue(
+    profile: PrinterProfile,
+    target_queue: str,
+    usb_uri: str,
+    conflicting_queues: list[QueueInfo],
+) -> bool:
+    for queue in conflicting_queues:
+        if not validate_queue_name(queue.name):
+            continue
+        print_info(f"Removing conflicting queue '{queue.name}'...")
+        run_text(["cancel", "-a", queue.name], use_sudo=True, timeout=15)
+        run_text(["lpadmin", "-x", queue.name], use_sudo=True, timeout=15)
+
+    print_info(f"Configuring queue '{target_queue}' with plain usb:// and canone400.ppd...")
+    add_res = run_text(
+        [
+            "lpadmin",
+            "-p",
+            target_queue,
+            "-E",
+            "-v",
+            usb_uri,
+            "-P",
+            str(profile.ppd_path),
+            "-o",
+            f"PageSize={profile.default_page_size}",
+            "-o",
+            f"MediaType={profile.default_media_type}",
+        ],
+        use_sudo=True,
+        timeout=20,
+        capture=False,
+    )
+    if add_res.returncode != 0:
+        print_err("lpadmin failed to create queue.")
+        return False
+
+    default_res = run_text(["lpadmin", "-d", target_queue], use_sudo=True, timeout=15, capture=False)
+    if default_res.returncode != 0:
+        print_warn(f"Could not set '{target_queue}' as default destination.")
+    print_ok(f"Queue '{target_queue}' is enabled and set as default.")
+    return True
+
+
+def run_offline_self_test(profile: PrinterProfile, queue_name: str, usb_uri: str) -> bool:
+    print_info("Running zero-paper offline pstocanonij/IVEC verification...")
+    ppd_in_cups = Path("/etc/cups/ppd") / f"{queue_name}.ppd"
+    safe_user = re.sub(r"[^A-Za-z0-9_.-]", "", os.environ.get("USER", "user")) or "user"
+
+    with tempfile.TemporaryDirectory(prefix="lnx-printer-test-") as temp_name:
+        temp_dir = Path(temp_name)
+        temp_dir.chmod(0o700)
+        sample_txt = temp_dir / "sample.txt"
+        sample_txt.write_text("lnx-printer offline verification\n", encoding="utf-8")
+
+        ps_res = run_bytes(
+            [
+                "cupsfilter",
+                "-e",
+                "-d",
+                queue_name,
+                "-p",
+                str(ppd_in_cups),
+                "-o",
+                f"PageSize={profile.default_page_size}",
+                "-o",
+                f"MediaType={profile.default_media_type}",
+                "-m",
+                "application/vnd.cups-postscript",
+                str(sample_txt),
+            ],
+            use_sudo=True,
+            timeout=25,
+        )
+        if ps_res.returncode != 0 or not ps_res.stdout:
+            print_err("cupsfilter failed to produce PostScript.")
+            return False
+
+        sample_ps = temp_dir / "sample.ps"
+        sample_ps.write_bytes(ps_res.stdout)
+
+        # pstocanonij crashes with SIGSEGV if DEVICE_URI is unset.
+        ivec_res = run_bytes(
+            [
+                f"PPD={ppd_in_cups}",
+                f"DEVICE_URI={usb_uri}",
+                "CONTENT_TYPE=application/vnd.cups-postscript",
+                "/usr/lib/cups/filter/pstocanonij",
+                "1",
+                safe_user,
+                "lnx-printer-test",
+                "1",
+                f"PageSize={profile.default_page_size} MediaType={profile.default_media_type}",
+                str(sample_ps),
+            ],
+            use_sudo=True,
+            timeout=25,
+        )
+        if ivec_res.returncode != 0 or len(ivec_res.stdout) == 0 or b"ivec" not in ivec_res.stdout[:512]:
+            stderr_preview = ivec_res.stderr.decode("utf-8", errors="ignore").strip()
+            print_err(f"Offline pstocanonij check failed (exit {ivec_res.returncode}).")
+            if stderr_preview:
+                print(stderr_preview[-600:], file=sys.stderr)
+            return False
+
+    print_ok(f"Offline verification passed ({len(ivec_res.stdout)} bytes Canon IVEC generated).")
+    return True
+
+
+def send_test_print(queue_name: str) -> bool:
+    print_info(f"Sending 1-line A4 test print to '{queue_name}'...")
+    result = subprocess.run(
+        ["lp", "-d", queue_name, "-o", "PageSize=A4"],
+        input="lnx-printer Canon E414 test OK\n",
+        env=build_c_locale_env(),
+        text=True,
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+    if result.returncode != 0:
+        print_err(f"Test print failed: {result.stderr.strip()}")
+        return False
+    print_ok(result.stdout.strip() or "Test print queued.")
+    return True
+
+
+def install_pritingo(package_managers: PackageManagers) -> bool:
+    if is_pacman_package_installed("pritingo"):
+        print_ok("pritingo is already installed.")
+        return True
+    if package_managers.aur_helper is None:
+        print_warn(
+            "Neither paru nor yay was found. Install an AUR helper first to install pritingo."
+        )
+        return False
+    print_info(f"Installing pritingo via {package_managers.aur_helper}...")
+    result = run_text(
+        [package_managers.aur_helper, "-S", "--needed", "pritingo"],
+        timeout=600,
+        capture=False,
+    )
+    return result.returncode == 0
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog=APP_NAME,
+        description="Focused printer diagnostics and one-shot fixes for Arch-based Linux.",
+    )
+    # model (str | None): Target model slug or command. Default: None (prints info + models).
+    #   - None         : Show tool info, detected package managers, and supported models.
+    #   - "list"       : List supported printer models only.
+    #   - "canon-e414" : Run diagnostics and fix workflow for Canon PIXMA E414 / E410 series.
+    parser.add_argument(
+        "model",
+        nargs="?",
+        choices=["list", *SUPPORTED_MODELS.keys()],
+        help="Printer model slug or 'list'. Omit to display tool info and supported models.",
+    )
+    # check (bool): Diagnostic-only mode. Default: False.
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Check status and report issues without making any system changes.",
+    )
+    # yes (bool): Skip interactive confirmation prompt. Default: False.
+    parser.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Apply fixes without prompting for confirmation.",
+    )
+    # queue (str): CUPS queue name. Default: "Canon_E414".
+    # Valid: 1-64 characters matching ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$.
+    parser.add_argument(
+        "--queue",
+        default=None,
+        help="Override target CUPS queue name (default: profile default, e.g. Canon_E414).",
+    )
+    # uri (str | None): Explicit plain usb:// URI override. Default: None (auto-detected).
+    parser.add_argument(
+        "--uri",
+        default=None,
+        help="Override auto-detected plain usb:// URI (must match Canon E410/E414 usb:// format).",
+    )
+    # archive (Path | None): Local driver tarball path. Default: None (checks backup, then downloads).
+    parser.add_argument(
+        "--archive",
+        type=Path,
+        default=None,
+        help="Path to local cnijfilter-e400series-4.10-1-deb.tar.gz (MD5 still verified).",
+    )
+    # no_backup (bool): Skip caching verified archive to ~/.local/share/canon-driver-backup/. Default: False.
+    parser.add_argument(
+        "--no-backup",
+        action="store_true",
+        help="Do not save a local backup copy of the verified driver archive.",
+    )
+    # test_print (bool): Send a 1-line A4 paper test after setup. Default: False.
+    parser.add_argument(
+        "--test-print",
+        action="store_true",
+        help="Send a single-line A4 test print after successful verification.",
+    )
+    # with_pritingo (bool): Install AUR pritingo (fixes multi-page drop, duplex, auto-rotate). Default: False.
+    parser.add_argument(
+        "--with-pritingo",
+        action="store_true",
+        help="Install pritingo via paru/yay for multi-page jobs, duplex, and auto-rotation.",
+    )
+    # with_scan (bool): Install sane for flatbed scanning. Default: False.
+    parser.add_argument(
+        "--with-scan",
+        action="store_true",
+        help="Install sane via pacman for scanner support.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"{APP_NAME} {APP_VERSION}",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    package_managers = detect_package_managers()
+
+    if args.model is None:
+        show_overview(package_managers)
+        return 0
+    if args.model == "list":
+        show_supported_models()
+        return 0
+
+    if not is_arch_based():
+        print_err("This tool only supports Arch-based Linux distributions with pacman.")
+        return 1
+    if os.geteuid() == 0:
+        print_err("Do not run lnx-printer as root (makepkg refuses root). Run as a regular user; sudo will be requested when needed.")
+        return 1
+    if shutil.which("sudo") is None:
+        print_err("'sudo' is required but not found.")
+        return 1
+
+    profile = SUPPORTED_MODELS[args.model]
+    target_queue = args.queue if args.queue is not None else profile.default_queue
+    if not validate_queue_name(target_queue):
+        print_err(f"Invalid queue name '{target_queue}'. Use 1-64 chars: [A-Za-z0-9][A-Za-z0-9_-]*")
+        return 1
+
+    if args.uri is not None and validate_usb_uri(args.uri, profile) is None:
+        print_err(f"Invalid or unsupported USB URI: {args.uri}")
+        return 1
+
+    report = diagnose_printer(profile, target_queue, args.uri)
+    print_diagnostics(profile, report)
+
+    if args.check:
+        return 0 if not report.issues else 2
+
+    if not report.issues and not args.test_print and not args.with_pritingo and not args.with_scan:
+        print()
+        print_ok("Nothing to fix. Printer setup is already healthy.")
+        print_info("Tip: Use 'pritingo' for multi-page PDFs (E410/E414 may drop pages after page 1 via CUPS).")
+        return 0
+
+    if report.issues and not confirm_action("Apply the targeted fix now?", args.yes):
+        print_info("Cancelled. No changes were made.")
+        return 0
+
+    packages_to_install = list(report.missing_runtime_packages)
+    if report.needs_driver_install:
+        for pkg in report.missing_build_packages:
+            if pkg not in packages_to_install:
+                packages_to_install.append(pkg)
+    if args.with_scan and not is_pacman_package_installed("sane") and "sane" not in packages_to_install:
+        packages_to_install.append("sane")
+
+    if not install_repo_packages(packages_to_install):
+        return 1
+    if not ensure_cups_running():
+        print_err("Failed to enable/start cups.service.")
+        return 1
+
+    if report.needs_driver_install:
+        if not build_and_install_e400_driver(profile, args.archive, save_backup=not args.no_backup):
+            return 1
+    elif not report.ppd_symlink_exists:
+        if not ensure_ppd_symlink(profile):
+            print_warn(f"Could not create symlink {profile.ppd_model_symlink}.")
+
+    # Re-query USB URI if cups.service or usbutils was just installed.
+    usb_uri = args.uri or report.usb_uri
+    if usb_uri is None and shutil.which("lpinfo") is not None:
+        lpinfo_res = run_text(["lpinfo", "-v"], use_sudo=True, timeout=20)
+        for line in lpinfo_res.stdout.splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2 and validate_usb_uri(parts[1], profile) is not None:
+                usb_uri = parts[1]
+                break
+
+    if usb_uri is None:
+        print_warn(
+            "Driver and packages are ready, but no Canon E414 USB URI was found. "
+            "Turn on the printer, connect it directly via USB, and re-run: "
+            f"{APP_NAME} {profile.slug}"
+        )
+        return 0
+
+    if report.needs_queue_setup or report.needs_driver_install:
+        if not configure_cups_queue(profile, target_queue, usb_uri, report.conflicting_queues):
+            return 1
+        if not run_offline_self_test(profile, target_queue, usb_uri):
+            return 1
+
+    if args.with_pritingo and not install_pritingo(package_managers):
+        print_warn("Core printer fix succeeded, though pritingo could not be installed.")
+
+    if args.test_print and not send_test_print(target_queue):
+        return 1
+
+    print()
+    print_ok(f"{profile.display_name} is ready on queue '{target_queue}'.")
+    print_info("LibreOffice/PDF tip: Select queue '" + target_queue + "' and Paper Size 'A4'.")
+    print_info("Landscape tip: pdftopdf auto-rotates landscape A4 onto portrait paper; verify in print preview.")
+    if not is_pacman_package_installed("pritingo"):
+        print_info(f"Multi-page tip: Run '{APP_NAME} {profile.slug} --with-pritingo' if multi-page jobs drop pages.")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print("\n[INFO] Interrupted.", file=sys.stderr)
+        raise SystemExit(130)
